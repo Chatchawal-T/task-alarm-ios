@@ -1,0 +1,100 @@
+name: Build TaskAlarm iOS IPA
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+    inputs:
+      google_ios_client_id:
+        description: "Optional Google iOS OAuth Client ID override"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-unsigned-ipa:
+    runs-on: macos-26
+
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v4
+
+      - name: Show Xcode Version
+        run: xcodebuild -version
+
+      - name: Inject Optional Google iOS Client ID Override
+        env:
+          INPUT_CLIENT_ID: ${{ inputs.google_ios_client_id }}
+          VAR_CLIENT_ID: ${{ vars.GOOGLE_IOS_CLIENT_ID }}
+        run: |
+          python3 - <<'PY'
+          import os, plistlib
+          cid = (os.environ.get("INPUT_CLIENT_ID") or os.environ.get("VAR_CLIENT_ID") or "").strip()
+          if not cid:
+              print("Keeping embedded GOOGLE_IOS_CLIENT_ID in Info.plist.")
+              raise SystemExit(0)
+          plist_path = "TaskAlarm/Info.plist"
+          with open(plist_path, "rb") as f:
+              pl = plistlib.load(f)
+          pl["GOOGLE_IOS_CLIENT_ID"] = cid
+          prefix = cid.replace(".apps.googleusercontent.com", "")
+          rev_scheme = f"com.googleusercontent.apps.{prefix}"
+          url_types = pl.get("CFBundleURLTypes", [])
+          for entry in url_types:
+              if entry.get("CFBundleURLName") == "com.idcreative.taskalarm.googleoauth":
+                  entry["CFBundleURLSchemes"] = [rev_scheme]
+          pl["CFBundleURLTypes"] = url_types
+          with open(plist_path, "wb") as f:
+              plistlib.dump(pl, f)
+          print(f"Injected override scheme {rev_scheme}")
+          PY
+
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+
+      - name: Generate Xcode Project
+        run: xcodegen generate
+
+      - name: Archive Unsigned Device App (iphoneos arm64)
+        run: |
+          xcodebuild clean archive \
+            -project TaskAlarm.xcodeproj \
+            -scheme TaskAlarm \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -archivePath "$PWD/build/TaskAlarm.xcarchive" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES
+
+      - name: Package Unsigned .ipa
+        run: |
+          mkdir -p "$PWD/build/Payload"
+          cp -R "$PWD/build/TaskAlarm.xcarchive/Products/Applications/TaskAlarm.app" "$PWD/build/Payload/"
+          cd "$PWD/build"
+          zip -qry TaskAlarm-Unsigned.ipa Payload
+          ls -lh TaskAlarm-Unsigned.ipa
+
+      - name: Upload TaskAlarm-Unsigned.ipa Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TaskAlarm-Unsigned-IPA
+          path: build/TaskAlarm-Unsigned.ipa
+          retention-days: 90
+
+      - name: Publish GitHub Release IPA
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view v1.0.0 >/dev/null 2>&1; then
+            gh release upload v1.0.0 build/TaskAlarm-Unsigned.ipa --clobber
+          else
+            gh release create v1.0.0 build/TaskAlarm-Unsigned.ipa --title "TaskAlarm iOS v1.0.0" --notes "TaskAlarm iPhone app (AlarmKit + Google Tasks)"
+          fi
